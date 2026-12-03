@@ -19,31 +19,33 @@ from tricount_client import Entry, Tricount, TricountClient, fmt, split_amount
 TYPE_LABELS = {"NORMAL": "gasto", "INCOME": "ingreso", "BALANCE": "reembolso"}
 CATEGORIES = {"TRAVEL", "ENTERTAINMENT", "GROCERIES", "HEALTHCARE", "INSURANCE", "RENT_AND_UTILITIES",
               "FOOD_AND_DRINK", "SHOPPING", "TRANSPORT", "OTHER", "UNCATEGORIZED"}
-CONFIRM_NOTE = ("VISTA PREVIA: no se guardó nada. Muéstrale este resumen al usuario y, solo si lo "
-                "confirma explícitamente, vuelve a llamar con confirm=true.")
-ACTING_AS_DOC = ("acting_as: el miembro del tricount que es el usuario con quien conversas, tal como lo "
-                 "confirmó tras connect_tricount. \"Yo\", \"me\" o \"conmigo\" se refieren a este miembro.")
+CONFIRM_NOTE = ("PREVIEW: nothing was saved. Show this summary to the user. If, and only if, the "
+                "user agrees, call the tool again with confirm=true.")
+ACTING_AS_DOC = ("acting_as: the tricount member that is the user, confirmed after "
+                 "connect_tricount.")
 
 # Guía de uso. Se entrega a cualquier cliente MCP (Claude, ChatGPT, etc.) al conectarse; las reglas
 # críticas además se validan en código (acting_as obligatorio y confirm=true para escribir).
 INSTRUCTIONS = """\
-Servidor para consultar y editar tricounts (gastos compartidos). Sigue este flujo:
+Server to read and change tricounts (shared expenses). Do this flow:
 
-1. Tricount: si el usuario no ha dado el link de un tricount (https://tricount.com/tXXXX), pídeselo.
-   No inventes ni reutilices keys de otras conversaciones.
-2. Conectar: llama a connect_tricount con ese link. Muéstrale los miembros y PREGÚNTALE cuál de ellos
-   es. No lo deduzcas de su nombre de cuenta, su correo ni de conversaciones anteriores: pregunta y
-   espera la respuesta. Hay nombres parecidos y equivocarse carga gastos a otra persona.
-3. Identidad: usa ese miembro como acting_as en toda escritura. "Yo", "me", "conmigo" = acting_as.
-   Si el usuario cambia de tricount, repite los pasos 2 y 3.
-4. Escribir (create_expense, create_income, create_reimbursement, delete_entry): llama primero SIN confirm; muestra
-   la vista previa (monto, quién pagó, reparto, fecha) y solo si el usuario confirma explícitamente
-   vuelve a llamar con confirm=true. Cada confirmación vale para un único movimiento.
-5. Ambigüedad: si un nombre no calza o coincide con varios miembros, pregunta; no adivines.
-6. Borrar: identifica el movimiento con list_expenses y confirma con el usuario cuál es antes de borrar.
+1. Tricount: if the user does not give a tricount link (https://tricount.com/tXXXX), ask for it.
+   Do not invent a key and do not use a key from an earlier conversation.
+2. Connect: call connect_tricount with that link. Show the members and ASK the user which member
+   is the user. Do not use the account name, the email or an earlier conversation to decide.
+   Wait for the answer. Similar names exist, and a wrong member puts expenses on another person.
+3. Identity: use that member as acting_as in each write. "I", "me" and "my" = acting_as.
+   If the user changes the tricount, do steps 2 and 3 again.
+4. Write (create_expense, create_income, create_reimbursement, delete_entry): first call the tool
+   without confirm. Show the preview (amount, payer, split, date). If the user agrees, call the
+   tool again with confirm=true. One confirmation applies to one movement only.
+5. Ambiguous name: if a name does not match, or it matches more than one member, ask the user.
+   Do not guess.
+6. Delete: find the movement with list_expenses. Ask the user which movement to delete. Then
+   delete it.
 
-Notas: los montos van en la moneda del tricount (CLP sin decimales). En los balances, positivo
-significa que al miembro le deben y negativo que debe.
+Notes: amounts use the tricount currency (CLP has no decimals). In the balances, a positive value
+means that the member must receive money, and a negative value means that the member must pay.
 """
 
 try:
@@ -87,7 +89,7 @@ def _audit(action: str, t: Tricount, acting_as: str, **details) -> None:
 def _resolve(tricount: str | None) -> str:
     tricount = tricount or os.environ.get("TRICOUNT_DEFAULT")
     if not tricount:
-        raise ValueError("Falta el link o key del tricount.")
+        raise ValueError("The link or key of the tricount is missing.")
     return tricount
 
 
@@ -100,7 +102,7 @@ def _match(name: str, members: list[str]) -> str:
     partial = [m for m in members if m.lower().startswith(low) or low in m.lower()]
     if len(partial) == 1:
         return partial[0]
-    raise ValueError(f"Miembro '{name}' no encontrado o ambiguo. Miembros: {', '.join(members)}")
+    raise ValueError(f"Member '{name}' not found or ambiguous. Members: {', '.join(members)}")
 
 
 def _entry_dict(e: Entry) -> dict:
@@ -122,12 +124,11 @@ def _entry_dict(e: Entry) -> dict:
 
 @_tool()
 def connect_tricount(tricount: str) -> dict:
-    """Primer paso al trabajar con un tricount: valida el link y devuelve su título y miembros.
-    Después pregúntale al usuario cuál de esos miembros es él o ella, y usa ese nombre como
-    acting_as en las herramientas que escriben.
+    """First step with a tricount: check the link and return the title and the members.
+    Then ask the user which member is the user. Use that name as acting_as in the write tools.
 
     Args:
-        tricount: link (https://tricount.com/tXXXX) o key del tricount.
+        tricount: link (https://tricount.com/tXXXX) or key of the tricount.
     """
     t = client.get_tricount(tricount, fresh=True)
     return {
@@ -136,18 +137,18 @@ def connect_tricount(tricount: str) -> dict:
         "moneda": t.currency,
         "miembros": t.members,
         "cantidad_movimientos": len(t.entries),
-        "siguiente_paso": ("Muestra los miembros y pregúntale al usuario cuál de ellos es. No lo "
-                           "deduzcas; espera su respuesta antes de crear o borrar movimientos."),
+        "siguiente_paso": ("Show the members and ask the user which member is the user. Do not guess. "
+                           "Wait for the answer before you create or delete movements."),
     }
 
 
 @_tool()
 def get_tricount_summary(tricount: str | None = None) -> dict:
-    """Resumen de un tricount: título, moneda, miembros, gasto total, balances de cada
-    miembro y las transferencias sugeridas para saldar las deudas.
+    """Summary of a tricount: title, currency, members, total expense, the balance of each
+    member and the suggested transfers to clear the debts.
 
     Args:
-        tricount: link (https://tricount.com/tXXXX) o key del tricount.
+        tricount: link (https://tricount.com/tXXXX) or key of the tricount.
     """
     t = client.get_tricount(_resolve(tricount))
     expenses = [e for e in t.entries if e.type == "NORMAL"]
@@ -182,17 +183,17 @@ def list_expenses(
     include_reimbursements: bool = True,
     limit: int = 100,
 ) -> dict:
-    """Lista los movimientos de un tricount (más recientes primero), con filtros opcionales.
+    """List the movements of a tricount, newest first. The filters are optional.
 
     Args:
-        tricount: link o key del tricount.
-        paid_by: solo los que pagó este miembro.
-        involving: solo los que incluyen a este miembro en el reparto.
-        search: texto a buscar en la descripción o categoría.
-        date_from: fecha mínima (YYYY-MM-DD), inclusive.
-        date_to: fecha máxima (YYYY-MM-DD), inclusive.
-        include_reimbursements: incluir reembolsos entre miembros.
-        limit: máximo de resultados.
+        tricount: link or key of the tricount.
+        paid_by: only the movements that this member paid.
+        involving: only the movements that include this member in the split.
+        search: text to find in the description or the category.
+        date_from: first date (YYYY-MM-DD), included.
+        date_to: last date (YYYY-MM-DD), included.
+        include_reimbursements: include the reimbursements between members.
+        limit: maximum number of results.
     """
     t = client.get_tricount(_resolve(tricount))
     entries = list(reversed(t.entries))
@@ -225,12 +226,12 @@ def list_expenses(
 
 @_tool()
 def get_member_detail(member: str, tricount: str | None = None) -> dict:
-    """Detalle de un miembro: cuánto pagó, cuánto le corresponde, cuánto recibió en ingresos,
-    su balance, a quién debe o quién le debe, y sus gastos por categoría.
+    """Detail of one member: amount paid, the share of that member, income received, balance,
+    who must pay whom, and the expenses by category.
 
     Args:
-        member: nombre del miembro (acepta coincidencia parcial).
-        tricount: link o key del tricount.
+        member: name of the member (a part of the name is sufficient).
+        tricount: link or key of the tricount.
     """
     t = client.get_tricount(_resolve(tricount))
     who = _match(member, t.members)
@@ -319,40 +320,40 @@ def create_expense(
     expense_date: date | None = None,
     confirm: bool = False,
 ) -> dict:
-    """Crea un gasto en un tricount. Sin confirm=true solo devuelve una vista previa.
+    """Create an expense in a tricount. Without confirm=true, the tool returns only a preview.
 
-    El reparto se define con UNA de estas opciones (si no se da ninguna, se reparte en
-    partes iguales entre todos los miembros):
-      - split_among: lista de miembros, en partes iguales.
-      - exact_amounts: monto exacto por miembro; debe sumar `amount`.
-      - ratios: proporción por miembro (p. ej. {"Ana": 2, "Juan": 1}).
+    Set the split with ONE of these options. With no option, the tool splits the amount in equal
+    parts between all members:
+      - split_among: member list, in equal parts.
+      - exact_amounts: exact amount for each member; the sum must be equal to `amount`.
+      - ratios: ratio of each member (for example {"Ana": 2, "Juan": 1}).
 
     Args:
         {acting_as}
-        description: qué se compró.
-        amount: monto total (positivo), en la moneda del tricount.
-        paid_by: quién pagó ("yo" = acting_as).
-        tricount: link o key del tricount.
+        description: what the user bought.
+        amount: total amount (positive), in the tricount currency.
+        paid_by: member that paid ("I" = acting_as).
+        tricount: link or key of the tricount.
         category: FOOD_AND_DRINK, GROCERIES, TRANSPORT, TRAVEL, ENTERTAINMENT, SHOPPING,
-            RENT_AND_UTILITIES, HEALTHCARE, INSURANCE, OTHER; o un texto libre (categoría personalizada).
-        expense_date: fecha del gasto (YYYY-MM-DD); por defecto hoy.
-        confirm: true para guardar de verdad.
+            RENT_AND_UTILITIES, HEALTHCARE, INSURANCE, OTHER; or free text (custom category).
+        expense_date: date of the expense (YYYY-MM-DD); default today.
+        confirm: true to save the movement.
     """
     if sum(x is not None for x in (split_among, exact_amounts, ratios)) > 1:
-        raise ValueError("Usa solo una de split_among, exact_amounts o ratios.")
+        raise ValueError("Use only one of split_among, exact_amounts or ratios.")
     t = client.get_tricount(_resolve(tricount), fresh=confirm)
     me = _match(acting_as, t.members)
     cur = t.currency
     total = Decimal(str(amount))
     if total <= 0:
-        raise ValueError("El monto debe ser positivo.")
+        raise ValueError("The amount must be positive.")
     payer = _match(paid_by, t.members)
 
     ratio_by_member: dict[str, Decimal] = {}
     if exact_amounts:
         shares = {_match(n, t.members): Decimal(str(v)) for n, v in exact_amounts.items()}
         if sum(shares.values()) != total:
-            raise ValueError(f"Los montos exactos suman {sum(shares.values())}, no {total}.")
+            raise ValueError(f"The exact amounts add up to {sum(shares.values())}, not {total}.")
     else:
         if ratios:
             ratio_by_member = {_match(n, t.members): Decimal(str(v)) for n, v in ratios.items()}
@@ -400,27 +401,26 @@ def create_income(
     income_date: date | None = None,
     confirm: bool = False,
 ) -> dict:
-    """Crea un ingreso (dinero recibido, p. ej. una ayuda) en un tricount. Sin confirm=true
-    solo devuelve una vista previa.
+    """Create an income (money received, for example a benefit) in a tricount. Without confirm=true,
+    the tool returns only a preview.
 
     Args:
         {acting_as}
-        description: origen del ingreso.
-        amount: monto total recibido (positivo), en la moneda del tricount.
-        received_by: quién recibió el dinero ("yo" = acting_as).
-        tricount: link o key del tricount.
-        split_among: miembros a quienes corresponde el ingreso, en partes iguales
-            (por defecto, todos los miembros).
-        category: igual que en create_expense.
-        income_date: fecha del ingreso (YYYY-MM-DD); por defecto hoy.
-        confirm: true para guardar de verdad.
+        description: source of the income.
+        amount: total amount received (positive), in the tricount currency.
+        received_by: member that received the money ("I" = acting_as).
+        tricount: link or key of the tricount.
+        split_among: members that the income belongs to, in equal parts; default all members.
+        category: same as in create_expense.
+        income_date: date of the income (YYYY-MM-DD); default today.
+        confirm: true to save the movement.
     """
     t = client.get_tricount(_resolve(tricount), fresh=confirm)
     me = _match(acting_as, t.members)
     cur = t.currency
     total = Decimal(str(amount))
     if total <= 0:
-        raise ValueError("El monto debe ser positivo.")
+        raise ValueError("The amount must be positive.")
     receiver = _match(received_by, t.members)
     names = [_match(n, t.members) for n in split_among] if split_among else list(t.members)
     names = list(dict.fromkeys(names))
@@ -461,28 +461,28 @@ def create_reimbursement(
     reimbursement_date: date | None = None,
     confirm: bool = False,
 ) -> dict:
-    """Registra un reembolso (transferencia) de un miembro a otro. Sin confirm=true solo
-    devuelve una vista previa.
+    """Record a reimbursement (transfer) from one member to another member. Without confirm=true,
+    the tool returns only a preview.
 
     Args:
         {acting_as}
-        from_member: quién paga la deuda.
-        to_member: quién recibe el dinero.
-        amount: monto transferido (positivo).
-        tricount: link o key del tricount.
-        description: texto del movimiento.
-        reimbursement_date: fecha (YYYY-MM-DD); por defecto hoy.
-        confirm: true para guardar de verdad.
+        from_member: member that pays the debt.
+        to_member: member that receives the money.
+        amount: amount transferred (positive).
+        tricount: link or key of the tricount.
+        description: text of the movement.
+        reimbursement_date: date (YYYY-MM-DD); default today.
+        confirm: true to save the movement.
     """
     t = client.get_tricount(_resolve(tricount), fresh=confirm)
     me = _match(acting_as, t.members)
     cur = t.currency
     total = Decimal(str(amount))
     if total <= 0:
-        raise ValueError("El monto debe ser positivo.")
+        raise ValueError("The amount must be positive.")
     payer, receiver = _match(from_member, t.members), _match(to_member, t.members)
     if payer == receiver:
-        raise ValueError("Quien paga y quien recibe deben ser distintos.")
+        raise ValueError("The member that pays and the member that receives must be different.")
     # La app oficial guarda los reembolsos con monto negativo, igual que los gastos
     # (el API.md de elrandar/tricount-api dice positivo, pero así quedan invertidos).
     payload = {
@@ -511,20 +511,20 @@ def create_reimbursement(
 @_tool()
 @_with_acting_as_doc
 def delete_entry(acting_as: str, entry_id: int, tricount: str | None = None, confirm: bool = False) -> dict:
-    """Elimina un movimiento (gasto, ingreso o reembolso) por su id. Sin confirm=true solo
-    muestra qué se borraría. El id se obtiene con list_expenses.
+    """Delete a movement (expense, income or reimbursement) with its id. Without confirm=true, the
+    tool shows only the movement to delete. Get the id with list_expenses.
 
     Args:
         {acting_as}
-        entry_id: id del movimiento.
-        tricount: link o key del tricount.
-        confirm: true para borrar de verdad.
+        entry_id: id of the movement.
+        tricount: link or key of the tricount.
+        confirm: true to delete the movement.
     """
     t = client.get_tricount(_resolve(tricount), fresh=True)
     me = _match(acting_as, t.members)
     entry = next((e for e in t.entries if e.id == entry_id), None)
     if entry is None:
-        raise ValueError(f"No existe el movimiento {entry_id} en '{t.title}'.")
+        raise ValueError(f"Movement {entry_id} does not exist in '{t.title}'.")
     preview = {"tricount": t.title, "movimiento": _entry_dict(entry)}
     if not confirm:
         return {"borrado": False, "nota": CONFIRM_NOTE, "solicitado_por": me, **preview}
