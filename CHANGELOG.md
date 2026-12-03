@@ -16,6 +16,12 @@ All notable changes to this project are documented here. The format is based on
   `ingresos_que_le_corresponden`.
 - `test_write.py` covers incomes (preview, balances, totals and listing).
 
+### Changed
+
+- The text that a model reads is now in English, in ASD-STE100 style: the 8 tool descriptions,
+  `INSTRUCTIONS`, the preview note, the `siguiente_paso` hint and the error messages. Tool names,
+  parameter names, response keys and `tipo` values do not change.
+
 ### Fixed
 
 - Incomes were counted as expenses: they subtracted from `gasto_total`, `total_gastos_filtrados`,
