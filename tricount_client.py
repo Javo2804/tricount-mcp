@@ -288,10 +288,15 @@ def _extract_id(response: dict) -> int:
 ZERO_DECIMAL_CURRENCIES = {"CLP", "JPY", "KRW", "PYG", "ISK", "VND", "COP", "HUF", "TWD", "UGX", "XAF", "XOF"}
 
 
+def currency_unit(currency: str) -> Decimal:
+    """Unidad mínima de la moneda (1 para las que no usan decimales, 0.01 para el resto)."""
+    return Decimal(1) if currency in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")
+
+
 def split_amount(total: Decimal, weights: list[Decimal], currency: str) -> list[Decimal]:
     """Reparte `total` según `weights` en unidades mínimas de la moneda, sin perder ni sobrar
     nada: el resto se asigna uno a uno a los primeros miembros."""
-    unit = Decimal(1) if currency in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")
+    unit = currency_unit(currency)
     units = int((total / unit).to_integral_value())
     wsum = sum(weights)
     raw = [units * w / wsum for w in weights]
@@ -303,4 +308,4 @@ def split_amount(total: Decimal, weights: list[Decimal], currency: str) -> list[
 
 
 def fmt(value: Decimal, currency: str) -> str:
-    return str(value.quantize(Decimal(1) if currency in ZERO_DECIMAL_CURRENCIES else Decimal("0.01")))
+    return str(value.quantize(currency_unit(currency)))

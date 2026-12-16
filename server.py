@@ -9,12 +9,15 @@ import os
 import sys
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
+from typing import Any, TypeAlias
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from tricount_client import Entry, Tricount, TricountClient, fmt, split_amount
+from tricount_client import Entry, Tricount, TricountClient, currency_unit, fmt, split_amount
+
+Json: TypeAlias = dict[str, Any]
 
 TYPE_LABELS = {"NORMAL": "gasto", "INCOME": "ingreso", "BALANCE": "reembolso"}
 CATEGORIES = {"TRAVEL", "ENTERTAINMENT", "GROCERIES", "HEALTHCARE", "INSURANCE", "RENT_AND_UTILITIES",
@@ -281,13 +284,64 @@ def _category_fields(category: str | None) -> dict:
     return {"category": "OTHER", "category_custom": category}
 
 
-def _allocation(uuid_: str, value: Decimal, currency: str, ratio: Decimal | None = None) -> dict:
-    alloc = {"membership_uuid": uuid_, "amount": {"value": fmt(value, currency), "currency": currency}}
-    if ratio is not None:
-        alloc |= {"type": "RATIO", "share_ratio": int(ratio) if ratio == int(ratio) else float(ratio)}
-    else:
-        alloc["type"] = "AMOUNT"
-    return alloc
+def _money(value: Decimal, currency: str) -> dict[str, str]:
+    return {"value": fmt(value, currency), "currency": currency}
+
+
+def _allocation(uuid_: str, value: Decimal, currency: str, ratio: Decimal | None = None) -> Json:
+    share: Json = (
+        {"type": "AMOUNT"}
+        if ratio is None
+        else {"type": "RATIO", "share_ratio": int(ratio) if ratio == int(ratio) else float(ratio)}
+    )
+    return {"membership_uuid": uuid_, "amount": _money(value, currency), **share}
+
+
+def _exchange_rate(t: Tricount, currency: str | None, exchange_rate: float | None) -> tuple[str, Decimal | None]:
+    """Devuelve (moneda, tipo de cambio); el tipo de cambio es None si la moneda es la del tricount."""
+    cur = (currency or t.currency).strip().upper()
+    rate = None if exchange_rate is None else Decimal(str(exchange_rate))
+    if cur == t.currency:
+        if rate not in (None, 1):
+            raise ValueError(f"exchange_rate solo aplica si currency difiere de la del tricount ({t.currency}).")
+        return cur, None
+    if rate is None or rate <= 0:
+        raise ValueError(f"Indica exchange_rate (unidades de {t.currency} por 1 {cur}) para un monto en {cur}.")
+    return cur, rate
+
+
+def _amount_fields(
+    t: Tricount,
+    sign: int,
+    total: Decimal,
+    shares: dict[str, Decimal],
+    cur: str,
+    rate: Decimal | None,
+    ratios: dict[str, Decimal] | None = None,
+) -> Json:
+    """`amount` y `allocations` de una entrada. Si `cur` no es la moneda del tricount, la API espera
+    `amount` en la moneda del tricount, `amount_local` en la moneda del gasto y `exchange_rate`
+    (moneda del tricount por 1 unidad de la del gasto)."""
+    ratios = ratios or {}
+    reg, reg_total, reg_shares = cur, total, shares
+    if rate is not None:
+        reg = t.currency
+        reg_total = (total * rate).quantize(currency_unit(reg))
+        reg_shares = dict(zip(shares, split_amount(reg_total, list(shares.values()), reg)))
+    allocations = [_allocation(t.member_uuids[n], sign * v, reg, ratios.get(n)) for n, v in reg_shares.items()]
+    fields: Json = {"amount": _money(sign * reg_total, reg), "allocations": allocations}
+    if rate is None:
+        return fields
+    for alloc, local in zip(allocations, shares.values()):
+        alloc["amount_local"] = _money(sign * local, cur)
+    return fields | {"amount_local": _money(sign * total, cur), "exchange_rate": str(rate)}
+
+
+def _conversion_preview(t: Tricount, payload: Json, rate: Decimal | None) -> Json:
+    if rate is None:
+        return {}
+    converted = abs(Decimal(payload["amount"]["value"]))
+    return {"tipo_de_cambio": str(rate), "monto_en_moneda_del_tricount": _money(converted, t.currency)}
 
 
 def _with_acting_as_doc(fn):
@@ -317,6 +371,8 @@ def create_expense(
     ratios: dict[str, float] | None = None,
     category: str | None = None,
     expense_date: date | None = None,
+    currency: str | None = None,
+    exchange_rate: float | None = None,
     confirm: bool = False,
 ) -> dict:
     """Crea un gasto en un tricount. Sin confirm=true solo devuelve una vista previa.
@@ -330,19 +386,22 @@ def create_expense(
     Args:
         {acting_as}
         description: qué se compró.
-        amount: monto total (positivo), en la moneda del tricount.
+        amount: monto total (positivo), en `currency` (o en la moneda del tricount si no se indica).
         paid_by: quién pagó ("yo" = acting_as).
         tricount: link o key del tricount.
         category: FOOD_AND_DRINK, GROCERIES, TRANSPORT, TRAVEL, ENTERTAINMENT, SHOPPING,
             RENT_AND_UTILITIES, HEALTHCARE, INSURANCE, OTHER; o un texto libre (categoría personalizada).
         expense_date: fecha del gasto (YYYY-MM-DD); por defecto hoy.
+        currency: código ISO de la moneda del gasto (p. ej. "USD"); por defecto, la del tricount.
+        exchange_rate: unidades de la moneda del tricount por 1 unidad de `currency`
+            (obligatorio si `currency` difiere de la del tricount).
         confirm: true para guardar de verdad.
     """
     if sum(x is not None for x in (split_among, exact_amounts, ratios)) > 1:
         raise ValueError("Usa solo una de split_among, exact_amounts o ratios.")
     t = client.get_tricount(_resolve(tricount), fresh=confirm)
     me = _match(acting_as, t.members)
-    cur = t.currency
+    cur, rate = _exchange_rate(t, currency, exchange_rate)
     total = Decimal(str(amount))
     if total <= 0:
         raise ValueError("El monto debe ser positivo.")
@@ -364,12 +423,8 @@ def create_expense(
 
     payload = {
         "description": description,
-        "amount": {"value": fmt(-total, cur), "currency": cur},
+        **_amount_fields(t, -1, total, shares, cur, rate, ratio_by_member if ratios else None),
         "membership_uuid_owner": t.member_uuids[payer],
-        "allocations": [
-            _allocation(t.member_uuids[n], -v, cur, ratio_by_member.get(n) if ratios else None)
-            for n, v in shares.items()
-        ],
         "type_transaction": "NORMAL",
         "date": _entry_date(expense_date),
         **_category_fields(category),
@@ -383,6 +438,7 @@ def create_expense(
         "reparto": {n: fmt(v, cur) for n, v in shares.items()},
         "fecha": payload["date"][:10],
         "categoria": category or "UNCATEGORIZED",
+        **_conversion_preview(t, payload, rate),
     }
     return _save_or_preview(t, payload, preview, confirm, me, "create_expense")
 
@@ -398,6 +454,8 @@ def create_income(
     split_among: list[str] | None = None,
     category: str | None = None,
     income_date: date | None = None,
+    currency: str | None = None,
+    exchange_rate: float | None = None,
     confirm: bool = False,
 ) -> dict:
     """Crea un ingreso (dinero recibido, p. ej. una ayuda) en un tricount. Sin confirm=true
@@ -406,18 +464,21 @@ def create_income(
     Args:
         {acting_as}
         description: origen del ingreso.
-        amount: monto total recibido (positivo), en la moneda del tricount.
+        amount: monto total recibido (positivo), en `currency` (o en la moneda del tricount si no se indica).
         received_by: quién recibió el dinero ("yo" = acting_as).
         tricount: link o key del tricount.
         split_among: miembros a quienes corresponde el ingreso, en partes iguales
             (por defecto, todos los miembros).
         category: igual que en create_expense.
         income_date: fecha del ingreso (YYYY-MM-DD); por defecto hoy.
+        currency: código ISO de la moneda del ingreso (p. ej. "USD"); por defecto, la del tricount.
+        exchange_rate: cuántas unidades de la moneda del tricount equivale 1 unidad de `currency`
+            (obligatorio si `currency` difiere de la del tricount).
         confirm: true para guardar de verdad.
     """
     t = client.get_tricount(_resolve(tricount), fresh=confirm)
     me = _match(acting_as, t.members)
-    cur = t.currency
+    cur, rate = _exchange_rate(t, currency, exchange_rate)
     total = Decimal(str(amount))
     if total <= 0:
         raise ValueError("El monto debe ser positivo.")
@@ -429,9 +490,8 @@ def create_income(
     # (es lo que devuelve la API para los ingresos creados con la app oficial).
     payload = {
         "description": description,
-        "amount": {"value": fmt(total, cur), "currency": cur},
+        **_amount_fields(t, 1, total, shares, cur, rate),
         "membership_uuid_owner": t.member_uuids[receiver],
-        "allocations": [_allocation(t.member_uuids[n], v, cur) for n, v in shares.items()],
         "type_transaction": "INCOME",
         "date": _entry_date(income_date),
         **_category_fields(category),
@@ -445,6 +505,7 @@ def create_income(
         "reparto": {n: fmt(v, cur) for n, v in shares.items()},
         "fecha": payload["date"][:10],
         "categoria": category or "UNCATEGORIZED",
+        **_conversion_preview(t, payload, rate),
     }
     return _save_or_preview(t, payload, preview, confirm, me, "create_income")
 

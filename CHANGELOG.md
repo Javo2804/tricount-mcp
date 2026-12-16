@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `create_expense` and `create_income` accept optional `currency` (ISO code) and `exchange_rate` (tricount-currency units per 1 unit of `currency`). Foreign entries are saved as the API expects: `amount` in the tricount currency, `amount_local` in the spent currency, plus `exchange_rate`. Verified against the live API (JPY, USD, COP).
 - Write tool `create_income`: records an income (money received, e.g. a benefit), split in equal
   parts among members. Amounts are stored as positive values, as the official app does for
   incomes. Same preview / `confirm=true` flow as the other write tools.
