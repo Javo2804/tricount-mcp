@@ -14,7 +14,7 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from tricount_client import Entry, Tricount, TricountClient, fmt, split_amount
+from tricount_client import ZERO_DECIMAL_CURRENCIES, Entry, Tricount, TricountClient, fmt, split_amount
 
 TYPE_LABELS = {"NORMAL": "gasto", "INCOME": "ingreso", "BALANCE": "reembolso"}
 CATEGORIES = {"TRAVEL", "ENTERTAINMENT", "GROCERIES", "HEALTHCARE", "INSURANCE", "RENT_AND_UTILITIES",
@@ -398,6 +398,8 @@ def create_income(
     split_among: list[str] | None = None,
     category: str | None = None,
     income_date: date | None = None,
+    currency: str | None = None,
+    exchange_rate: float | None = None,
     confirm: bool = False,
 ) -> dict:
     """Crea un ingreso (dinero recibido, p. ej. una ayuda) en un tricount. Sin confirm=true
@@ -406,18 +408,27 @@ def create_income(
     Args:
         {acting_as}
         description: origen del ingreso.
-        amount: monto total recibido (positivo), en la moneda del tricount.
+        amount: monto total recibido (positivo), en `currency` (o en la moneda del tricount si no se indica).
         received_by: quién recibió el dinero ("yo" = acting_as).
         tricount: link o key del tricount.
         split_among: miembros a quienes corresponde el ingreso, en partes iguales
             (por defecto, todos los miembros).
         category: igual que en create_expense.
         income_date: fecha del ingreso (YYYY-MM-DD); por defecto hoy.
+        currency: código ISO de la moneda del ingreso (p. ej. "USD"); por defecto, la del tricount.
+        exchange_rate: cuántas unidades de la moneda del tricount equivale 1 unidad de `currency`
+            (obligatorio si `currency` difiere de la del tricount).
         confirm: true para guardar de verdad.
     """
     t = client.get_tricount(_resolve(tricount), fresh=confirm)
     me = _match(acting_as, t.members)
-    cur = t.currency
+    cur = (currency or t.currency).strip().upper()
+    foreign = cur != t.currency
+    rate = Decimal(str(exchange_rate)) if exchange_rate is not None else None
+    if foreign and (rate is None or rate <= 0):
+        raise ValueError(f"Indica exchange_rate (unidades de {t.currency} por 1 {cur}) para un ingreso en {cur}.")
+    if not foreign and rate is not None and rate != 1:
+        raise ValueError(f"exchange_rate solo aplica si currency difiere de la del tricount ({t.currency}).")
     total = Decimal(str(amount))
     if total <= 0:
         raise ValueError("El monto debe ser positivo.")
@@ -436,6 +447,10 @@ def create_income(
         "date": _entry_date(income_date),
         **_category_fields(category),
     }
+    if foreign:
+        # Monto equivalente en la moneda del tricount (lo que usan los balances).
+        local = (total * rate).quantize(Decimal(1) if t.currency in ZERO_DECIMAL_CURRENCIES else Decimal("0.01"))
+        payload["amount_local"] = {"value": fmt(local, t.currency), "currency": t.currency}
     preview = {
         "tricount": t.title,
         "descripcion": description,
@@ -446,6 +461,9 @@ def create_income(
         "fecha": payload["date"][:10],
         "categoria": category or "UNCATEGORIZED",
     }
+    if foreign:
+        preview["tipo_de_cambio"] = str(rate)
+        preview["monto_en_moneda_del_tricount"] = {"value": payload["amount_local"]["value"], "currency": t.currency}
     return _save_or_preview(t, payload, preview, confirm, me, "create_income")
 
 

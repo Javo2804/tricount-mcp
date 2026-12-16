@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `create_income` accepts an optional `currency` (ISO code) and `exchange_rate` (tricount-currency units per 1 unit of `currency`). For a foreign-currency income the entry is saved in that currency with `amount_local` in the tricount currency; the preview shows the rate and converted amount. Not yet verified against the live API.
 - Write tool `create_income`: records an income (money received, e.g. a benefit), split in equal
   parts among members. Amounts are stored as positive values, as the official app does for
   incomes. Same preview / `confirm=true` flow as the other write tools.
